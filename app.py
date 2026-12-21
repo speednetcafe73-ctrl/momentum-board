@@ -23,6 +23,9 @@ with st.sidebar:
     replay = st.time_input("Replay time (IST)", value=dtime(10, 0)) if mode.startswith("Replay") else None
     min_score = st.slider("Minimum score (of 10)", 4, 9, nse.MIN_SCORE)
     topn = st.slider("Picks per side", 3, 15, 8)
+    blast_n = st.slider("Blast picks to show", 1, 6, 4)
+    blast_min = st.slider("Blast minimum score", 6, 10, nse.BLAST_MIN)
+    blast_rvol = st.slider("Blast minimum volume (x normal)", 1.0, 3.0, nse.BLAST_MIN_RVOL, 0.1)
     refresh_label = st.selectbox("Auto-refresh", ["Off", "1 min", "2 min", "5 min"], index=2)
     st.caption("Data: Yahoo Finance 5-minute candles (may be delayed). Screening tool only - not investment advice.")
     if st.button("Clear signal log"):
@@ -43,6 +46,11 @@ def load_indices():
         return nse.fetch_indices()
     except Exception:
         return []
+
+
+@st.cache_data(ttl=120, show_spinner=False)
+def load_oi(symbols):
+    return nse.fetch_oi_map(list(symbols))
 
 
 def market_status(now):
@@ -67,12 +75,15 @@ def board():
         st.info(f"Market CLOSED  |  {now.strftime('%a %d %b %H:%M')} IST  |  showing the latest available session. "
                 f"Live signals appear Mon-Fri 9:15-15:30 IST.")
 
-    ok = nse.build_board(data, cutoff, BOARD_PATH, load_indices())
+    syms = tuple(nse.blast_symbols(data, cutoff, minscore=blast_min, limit=8))
+    oi, oi_note = load_oi(syms) if syms else ({}, None)
+    ok = nse.build_board(data, cutoff, BOARD_PATH, load_indices(), oi=oi, oi_note=oi_note or "",
+                         blast_limit=blast_n, blast_min=blast_min, blast_rvol=blast_rvol)
     if not ok:
         st.warning("Not enough data to build the board yet.")
         return
     with open(BOARD_PATH, encoding="utf-8") as f:
-        components.html(f.read(), height=2700, scrolling=True)
+        components.html(f.read(), height=3400, scrolling=True)
 
     # ---------------- signal log (new signals since you opened the page) ----------------
     uni = nse.build_universe(data)
