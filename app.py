@@ -69,13 +69,17 @@ def board():
         return
     cutoff = replay if replay else None
 
+    last_bar = max(d.index[-1] for d in data.values())
+    lag = (now - last_bar.to_pydatetime()).total_seconds() / 60
+    lag_txt = f"last candle {last_bar.strftime('%H:%M')} IST ({max(lag, 0):.0f} min old)"
     if market_status(now):
-        st.success(f"Market OPEN  |  {now.strftime('%a %d %b %H:%M:%S')} IST  |  refreshes: {refresh_label}")
+        st.success(f"Market OPEN  |  {now.strftime('%a %d %b %H:%M:%S')} IST  |  refreshes: {refresh_label}  |  {lag_txt}")
     else:
         st.info(f"Market CLOSED  |  {now.strftime('%a %d %b %H:%M')} IST  |  showing the latest available session. "
-                f"Live signals appear Mon-Fri 9:15-15:30 IST.")
+                f"Live signals appear Mon-Fri 9:15-15:30 IST. ({lag_txt})")
 
     syms = tuple(nse.blast_symbols(data, cutoff, minscore=blast_min, limit=8))
+    st.session_state["blast_syms"] = list(syms)
     oi, oi_note = load_oi(syms) if syms else ({}, None)
     ok = nse.build_board(data, cutoff, BOARD_PATH, load_indices(), oi=oi, oi_note=oi_note or "",
                          blast_limit=blast_n, blast_min=blast_min, blast_rvol=blast_rvol)
@@ -112,3 +116,26 @@ def board():
 
 st.title("📈 Momentum Board")
 board()
+
+
+# ---------------- LIVE CHART (TradingView widget, runs by itself, outside the refresh loop) ----------------
+def tv_symbol(sym):
+    return "NSE:" + sym.replace("&", "_").replace("-", "_")
+
+
+st.subheader("Live chart (VWAP + EMA + RSI + Volume)")
+opts = st.session_state.get("blast_syms") or []
+opts = opts + [s for s in sorted(nse.UNIVERSE) if s not in opts]
+pick = st.selectbox("Stock", opts, index=0, key="chart_sym")
+tv = """
+<div class="tradingview-widget-container" style="height:640px;width:100%">
+  <div id="tv_chart" style="height:100%;width:100%"></div>
+  <script src="https://s3.tradingview.com/tv.js"></script>
+  <script>
+  new TradingView.widget({autosize:true,symbol:"__SYM__",interval:"5",timezone:"Asia/Kolkata",theme:"dark",style:"1",
+    locale:"in",enable_publishing:false,allow_symbol_change:true,hide_side_toolbar:false,withdateranges:true,
+    studies:["VWAP@tv-basicstudies","MAExp@tv-basicstudies","RSI@tv-basicstudies"],container_id:"tv_chart"});
+  </script>
+</div>""".replace("__SYM__", tv_symbol(pick))
+components.html(tv, height=660)
+st.caption("Chart by TradingView (free widget). NSE prices there may be delayed unless your TradingView account has NSE real-time data.")
