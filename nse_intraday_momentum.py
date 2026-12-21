@@ -707,21 +707,24 @@ def _candles_svg(day, entry, sl, tp, orh, orl, w=620, h=260):
 
 def _oi_block(info):
     if not info:
-        return ('<div class="oi na"><b>OI:</b> not available right now (NSE did not respond). '
+        return ('<div class="oi na"><b>OI:</b> not available right now. '
                 'Check OI in your broker app before entry.</div>')
     c, p = info["call_doi"], info["put_doi"]
     tot = (abs(c) + abs(p)) or 1.0
     cw, pw = abs(c) / tot * 100, abs(p) / tot * 100
-    verdict, cls = {"BULLISH": ("Put writing > Call writing  =  BULLISH side", "up"),
-                    "BEARISH": ("Call writing > Put writing  =  BEARISH side", "dn"),
+    lab = "Fresh OI" if info.get("mode", "change") == "change" else "OI near ATM"
+    verdict, cls = {"BULLISH": ("Put OI > Call OI  =  BULLISH side", "up"),
+                    "BEARISH": ("Call OI > Put OI  =  BEARISH side", "dn"),
                     "NEUTRAL": ("Mixed OI  =  no clear side", "mid")}[info["bias"]]
     sup = f"{info['support']:.0f}" if info.get("support") else "-"
     res = f"{info['resistance']:.0f}" if info.get("resistance") else "-"
+    pcr = "-" if math.isnan(info["pcr"]) else f"{info['pcr']:.2f}"
+    iv = "" if math.isnan(info.get("iv", float("nan"))) else f' | ATM IV {info["iv"]:.0f}%'
     return (f'<div class="oi"><div class="oibar"><span class="c" style="width:{cw:.0f}%"></span>'
             f'<span class="p" style="width:{pw:.0f}%"></span></div>'
-            f'<div class="oilab"><span class="dn">Calls fresh OI {c:+,.0f}</span><span class="up">Puts fresh OI {p:+,.0f}</span></div>'
+            f'<div class="oilab"><span class="dn">Calls {lab} {c:+,.0f}</span><span class="up">Puts {lab} {p:+,.0f}</span></div>'
             f'<div class="oiv {cls}">{verdict}</div>'
-            f'<div class="oimeta">PCR {info["pcr"]:.2f} | Support {sup} | Resistance {res} | ATM IV {info["iv"]:.0f}% | NSE spot {info["spot"]:.2f}</div></div>')
+            f'<div class="oimeta">PCR {pcr} | Support {sup} | Resistance {res}{iv} | Spot {info["spot"]:.2f} | Expiry {info.get("expiry", "")}</div></div>')
 
 
 def listed_at(day, prev, side, minscore, min_rvol):
