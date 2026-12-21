@@ -526,7 +526,7 @@ def _board_rows(uni, date, cutoff):
         c6 = float(day["Close"].iloc[-7]) if n >= 7 else float(day["Open"].iloc[0])
         v6 = float(day["Volume"].iloc[-6:].sum())
         avgbar = float(day["Volume"].mean())
-        rows.append({"sym": sym, "day": day, "m": m, "ls": ls, "lf": lf, "ss": ss, "sf": sf,
+        rows.append({"sym": sym, "day": day, "prev": prev, "m": m, "ls": ls, "lf": lf, "ss": ss, "sf": sf,
                      "p30": m["last"] / c6 - 1, "burst": v6 / (avgbar * 6) if avgbar > 0 else float("nan"),
                      "spark": [float(x) for x in day["Close"].iloc[-75:]]})
     return rows
@@ -635,7 +635,8 @@ def select_blast(rows, oi=None, minscore=None, min_rvol=None, limit=4, strict_oi
             if strict_oi and status != "CONFIRMED":
                 continue
             rank = sc + (2.0 if status == "CONFIRMED" else 0.5 if status == "NEUTRAL" else 0.0) + min(rv, 4.0) / 2
-            picks.append({"r": r, "side": side, "score": sc, "flags": fl, "oi": info, "status": status, "rank": rank})
+            picks.append({"r": r, "side": side, "score": sc, "flags": fl, "oi": info, "status": status, "rank": rank,
+                          "minscore": minscore, "min_rvol": min_rvol})
     picks.sort(key=lambda p: p["rank"], reverse=True)
     seen, out = set(), []
     for p in picks:
@@ -723,6 +724,34 @@ def _oi_block(info):
             f'<div class="oimeta">PCR {info["pcr"]:.2f} | Support {sup} | Resistance {res} | ATM IV {info["iv"]:.0f}% | NSE spot {info["spot"]:.2f}</div></div>')
 
 
+def listed_at(day, prev, side, minscore, min_rvol):
+    """First candle (bar close time) of today's session when the stock met the blast technical rules."""
+    for i in range(6, len(day) + 1):
+        sub = day.iloc[:i]
+        m = metrics_for(sub, prev)
+        if m is None or abs(m["chg"]) * 100 > MAX_MOVE_PCT:
+            continue
+        (ls, lf), (ss, sf) = score_sides(m)
+        sc, fl = (ls, lf) if side == "LONG" else (ss, sf)
+        parts = fl.split("+")
+        rv = m["relvol"]
+        if sc >= minscore and "ORB" in parts and "VWAP" in parts and not math.isnan(rv) and rv >= min_rvol:
+            return {"time": (sub.index[-1] + timedelta(minutes=5)).strftime("%H:%M"), "price": m["last"], "chg": m["chg"]}
+    return None
+
+
+def _listed_html(p, side, last):
+    try:
+        L = listed_at(p["r"]["day"], p["r"]["prev"], side, p["minscore"], p["min_rvol"])
+    except Exception:
+        L = None
+    if not L:
+        return ""
+    since = (last / L["price"] - 1) * 100 if side == "LONG" else (L["price"] / last - 1) * 100
+    return (f'<div class="listed">Listed at <b>{L["time"]}</b> @ {L["price"]:.2f} ({L["chg"] * 100:+.2f}%) '
+            f'&rarr; since listing <b class="{"up" if since >= 0 else "dn"}">{since:+.2f}%</b></div>')
+
+
 def _pick_card(p):
     r, side, m = p["r"], p["side"], p["r"]["m"]
     entry, sl, tp, risk = trade_plan(m, side)
@@ -732,7 +761,7 @@ def _pick_card(p):
     return (f'<div class="pick"><div class="ph"><div><span class="psym">{_html.escape(r["sym"])}</span>'
             f'<span class="badge {side.lower()}">{side}</span><span class="st {st_cls}">{st_txt}</span></div>'
             f'<div><b>{m["last"]:.2f}</b> <span class="{"up" if m["chg"] >= 0 else "dn"}">{m["chg"] * 100:+.2f}%</span> '
-            f'<span class="score">{p["score"]}/10</span></div></div>{chart}'
+            f'<span class="score">{p["score"]}/10</span></div></div>{_listed_html(p, side, m["last"])}{chart}'
             f'<div class="plan"><div><i>Entry</i>{entry:.2f}</div><div class="dn"><i>Stop-loss</i>{sl:.2f}</div>'
             f'<div class="up"><i>Target</i>{tp:.2f}</div><div><i>Risk</i>{risk / entry * 100:.2f}%</div></div>'
             f'<div class="tags">{tags}</div>{_oi_block(p["oi"])}</div>')
@@ -755,7 +784,7 @@ _BLAST_CSS = """
 .psym{font-size:19px;font-weight:800;margin-right:8px}
 .badge{font-size:11px;font-weight:800;padding:2px 8px;border-radius:6px}.badge.long{background:#0d3a22;color:#22c55e}.badge.short{background:#3f1218;color:#ef4444}
 .st{font-size:11px;padding:2px 8px;border-radius:6px;margin-left:6px;font-weight:700}.st.ok{background:#0d3a22;color:#4ade80}.st.mid{background:#3a3210;color:#facc15}.st.na{background:#2b2f3a;color:#9ca3af}
-.chart{display:block;margin:8px 0}
+.chart{display:block;margin:8px 0}.listed{margin:6px 0 0;font-size:12px;color:#cbd5e1;background:#0e1526;border:1px solid #1b2740;border-radius:8px;padding:5px 8px}
 .plan{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;text-align:center}
 .plan div{background:#0e1526;border:1px solid #1b2740;border-radius:8px;padding:6px 4px;font-weight:700}
 .plan i{display:block;font-style:normal;font-size:10px;color:#94a3b8;font-weight:600;text-transform:uppercase}
