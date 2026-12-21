@@ -138,7 +138,7 @@ def metrics_for(day, prev_days):
     ctx = pd.concat([prev_days[-1], day])
     return {
         "prev_close": prev_close, "open": o, "last": last, "orh": orh, "orl": orl,
-        "vwap": vwap, "above": above, "relvol": relvol,
+        "vwap": vwap, "above": above, "relvol": relvol, "bars": n,
         "gap": o / prev_close - 1, "chg": last / prev_close - 1,
         "rsi": _rsi(ctx["Close"]), "atr": _atr(ctx),
         "ema20": float(ctx["Close"].ewm(span=20, adjust=False).mean().iloc[-1]),
@@ -526,7 +526,7 @@ def _board_rows(uni, date, cutoff):
         c6 = float(day["Close"].iloc[-7]) if n >= 7 else float(day["Open"].iloc[0])
         v6 = float(day["Volume"].iloc[-6:].sum())
         avgbar = float(day["Volume"].mean())
-        rows.append({"sym": sym, "m": m, "ls": ls, "lf": lf, "ss": ss, "sf": sf,
+        rows.append({"sym": sym, "day": day, "m": m, "ls": ls, "lf": lf, "ss": ss, "sf": sf,
                      "p30": m["last"] / c6 - 1, "burst": v6 / (avgbar * 6) if avgbar > 0 else float("nan"),
                      "spark": [float(x) for x in day["Close"].iloc[-75:]]})
     return rows
@@ -576,7 +576,201 @@ return asc?x-y:y-x});rows.forEach(function(r){tb.appendChild(r)})})});
 """
 
 
-def build_board(data, cutoff, path, indices, sample=False):
+# =====================================================
+# BLAST PICKS: strict shortlist (technicals + volume + OI on the same side) with chart
+# =====================================================
+BLAST_MIN = 8          # minimum score (of 10) for a "blast" pick
+BLAST_MIN_RVOL = 1.5   # volume must be at least this x normal
+
+
+def fetch_oi_map(symbols):
+    """NSE option-chain OI analysis for a few stocks. Returns (dict sym->analysis or None, error note or None)."""
+    symbols = list(symbols)
+    if not symbols:
+        return {}, None
+    try:
+        sess = nse_session()
+    except Exception as e:
+        return {s: None for s in symbols}, f"NSE not reachable ({type(e).__name__})"
+    out, ok = {}, 0
+    for s in symbols:
+        try:
+            out[s] = analyze_chain(fetch_chain(sess, s))
+            ok += 1
+        except Exception:
+            out[s] = None
+        _time.sleep(0.4)
+    err = None if ok else "NSE option-chain blocked or unavailable (common on cloud servers)"
+    return out, err
+
+
+def select_blast(rows, oi=None, minscore=None, min_rvol=None, limit=4, strict_oi=False):
+    """Pick the few stocks where momentum, volume, VWAP trend and (if known) OI all point the same way."""
+    minscore = BLAST_MIN if minscore is None else minscore
+    min_rvol = BLAST_MIN_RVOL if min_rvol is None else min_rvol
+    picks = []
+    for r in rows:
+        m = r["m"]
+        if m["bars"] < 6 or abs(m["chg"]) * 100 > MAX_MOVE_PCT:
+            continue
+        rv = m["relvol"]
+        if math.isnan(rv) or rv < min_rvol:
+            continue
+        for side in ("LONG", "SHORT"):
+            sc, fl = (r["ls"], r["lf"]) if side == "LONG" else (r["ss"], r["sf"])
+            parts = fl.split("+")
+            if sc < minscore or "ORB" not in parts or "VWAP" not in parts:
+                continue
+            info = (oi or {}).get(r["sym"])
+            want = "BULLISH" if side == "LONG" else "BEARISH"
+            if info:
+                if info["bias"] == want:
+                    status = "CONFIRMED"
+                elif info["bias"] == "NEUTRAL":
+                    status = "NEUTRAL"
+                else:
+                    continue                      # OI points the other way -> reject
+            else:
+                status = "UNVERIFIED"
+            if strict_oi and status != "CONFIRMED":
+                continue
+            rank = sc + (2.0 if status == "CONFIRMED" else 0.5 if status == "NEUTRAL" else 0.0) + min(rv, 4.0) / 2
+            picks.append({"r": r, "side": side, "score": sc, "flags": fl, "oi": info, "status": status, "rank": rank})
+    picks.sort(key=lambda p: p["rank"], reverse=True)
+    seen, out = set(), []
+    for p in picks:
+        if p["r"]["sym"] not in seen:
+            seen.add(p["r"]["sym"])
+            out.append(p)
+    return out[:limit]
+
+
+def blast_symbols(data, cutoff, minscore=None, limit=8):
+    """Technical-only shortlist (used to decide for which stocks to fetch OI)."""
+    uni = build_universe(data)
+    date = max(keys[-1] for _, keys in uni.values())
+    rows = _board_rows(uni, date, cutoff)
+    return [p["r"]["sym"] for p in select_blast(rows, None, minscore, limit=limit)]
+
+
+def _candles_svg(day, entry, sl, tp, orh, orl, w=620, h=260):
+    d = day.iloc[-75:]
+    n = len(d)
+    if n < 2:
+        return ""
+    typical = (d["High"] + d["Low"] + d["Close"]) / 3
+    cumv = d["Volume"].cumsum().replace(0, np.nan)
+    vw = ((typical * d["Volume"]).cumsum() / cumv).ffill().bfill()
+    lo = min(float(d["Low"].min()), sl, tp, entry)
+    hi = max(float(d["High"].max()), sl, tp, entry)
+    pad = (hi - lo) * 0.06 or 1.0
+    lo -= pad
+    hi += pad
+    ml, mr, mt, mb = 52, 84, 8, 20
+    pw, ph = w - ml - mr, h - mt - mb
+
+    def y(p):
+        return mt + (hi - p) / (hi - lo) * ph
+
+    step = pw / n
+    bw = max(step * 0.62, 1.4)
+    s = [f'<svg class="chart" viewBox="0 0 {w} {h}" width="100%" xmlns="http://www.w3.org/2000/svg">']
+    for i in range(5):
+        p = lo + (hi - lo) * i / 4
+        s.append(f'<line x1="{ml}" x2="{ml + pw}" y1="{y(p):.1f}" y2="{y(p):.1f}" stroke="#1b2740"/>')
+        s.append(f'<text x="{ml - 6}" y="{y(p) + 3:.1f}" fill="#64748b" font-size="10" text-anchor="end">{p:.2f}</text>')
+    for k in range(0, n, 12):
+        s.append(f'<text x="{ml + step * k:.1f}" y="{h - 5}" fill="#64748b" font-size="10">{d.index[k].strftime("%H:%M")}</text>')
+    for i, (o, hh, ll, c) in enumerate(zip(d["Open"], d["High"], d["Low"], d["Close"])):
+        x = ml + step * i + step / 2
+        col = "#22c55e" if c >= o else "#ef4444"
+        s.append(f'<line x1="{x:.1f}" x2="{x:.1f}" y1="{y(hh):.1f}" y2="{y(ll):.1f}" stroke="{col}"/>')
+        s.append(f'<rect x="{x - bw / 2:.1f}" y="{y(max(o, c)):.1f}" width="{bw:.1f}" height="{max(abs(y(o) - y(c)), 1.0):.1f}" fill="{col}"/>')
+    pts = " ".join(f"{ml + step * i + step / 2:.1f},{y(float(v)):.1f}" for i, v in enumerate(vw))
+    s.append(f'<polyline fill="none" stroke="#a78bfa" stroke-width="1.6" points="{pts}"/>')
+    s.append(f'<text x="{ml + 6}" y="{mt + 11}" fill="#a78bfa" font-size="10">VWAP</text>')
+
+    def hl(p, col, label, dash=""):
+        yy = y(p)
+        s.append(f'<line x1="{ml}" x2="{ml + pw}" y1="{yy:.1f}" y2="{yy:.1f}" stroke="{col}" stroke-width="1.2" {dash}/>')
+        s.append(f'<text x="{ml + pw + 4}" y="{yy + 3:.1f}" fill="{col}" font-size="10">{label}</text>')
+
+    hl(orh, "#64748b", "ORH", 'stroke-dasharray="3 3"')
+    hl(orl, "#64748b", "ORL", 'stroke-dasharray="3 3"')
+    hl(entry, "#38bdf8", f"E {entry:.2f}")
+    hl(sl, "#ef4444", f"SL {sl:.2f}", 'stroke-dasharray="5 3"')
+    hl(tp, "#22c55e", f"T {tp:.2f}", 'stroke-dasharray="5 3"')
+    s.append("</svg>")
+    return "".join(s)
+
+
+def _oi_block(info):
+    if not info:
+        return ('<div class="oi na"><b>OI:</b> not available right now (NSE did not respond). '
+                'Check OI in your broker app before entry.</div>')
+    c, p = info["call_doi"], info["put_doi"]
+    tot = (abs(c) + abs(p)) or 1.0
+    cw, pw = abs(c) / tot * 100, abs(p) / tot * 100
+    verdict, cls = {"BULLISH": ("Put writing > Call writing  =  BULLISH side", "up"),
+                    "BEARISH": ("Call writing > Put writing  =  BEARISH side", "dn"),
+                    "NEUTRAL": ("Mixed OI  =  no clear side", "mid")}[info["bias"]]
+    sup = f"{info['support']:.0f}" if info.get("support") else "-"
+    res = f"{info['resistance']:.0f}" if info.get("resistance") else "-"
+    return (f'<div class="oi"><div class="oibar"><span class="c" style="width:{cw:.0f}%"></span>'
+            f'<span class="p" style="width:{pw:.0f}%"></span></div>'
+            f'<div class="oilab"><span class="dn">Calls fresh OI {c:+,.0f}</span><span class="up">Puts fresh OI {p:+,.0f}</span></div>'
+            f'<div class="oiv {cls}">{verdict}</div>'
+            f'<div class="oimeta">PCR {info["pcr"]:.2f} | Support {sup} | Resistance {res} | ATM IV {info["iv"]:.0f}% | NSE spot {info["spot"]:.2f}</div></div>')
+
+
+def _pick_card(p):
+    r, side, m = p["r"], p["side"], p["r"]["m"]
+    entry, sl, tp, risk = trade_plan(m, side)
+    chart = _candles_svg(r["day"], entry, sl, tp, m["orh"], m["orl"])
+    st_cls, st_txt = {"CONFIRMED": ("ok", "OI CONFIRMED"), "NEUTRAL": ("mid", "OI NEUTRAL"), "UNVERIFIED": ("na", "OI UNVERIFIED")}[p["status"]]
+    tags = "".join(f"<span>{t}</span>" for t in p["flags"].split("+") if t) + f'<span>RVOL {m["relvol"]:.1f}x</span><span>Turnover {m["turnover_cr"]:,.0f} Cr</span>'
+    return (f'<div class="pick"><div class="ph"><div><span class="psym">{_html.escape(r["sym"])}</span>'
+            f'<span class="badge {side.lower()}">{side}</span><span class="st {st_cls}">{st_txt}</span></div>'
+            f'<div><b>{m["last"]:.2f}</b> <span class="{"up" if m["chg"] >= 0 else "dn"}">{m["chg"] * 100:+.2f}%</span> '
+            f'<span class="score">{p["score"]}/10</span></div></div>{chart}'
+            f'<div class="plan"><div><i>Entry</i>{entry:.2f}</div><div class="dn"><i>Stop-loss</i>{sl:.2f}</div>'
+            f'<div class="up"><i>Target</i>{tp:.2f}</div><div><i>Risk</i>{risk / entry * 100:.2f}%</div></div>'
+            f'<div class="tags">{tags}</div>{_oi_block(p["oi"])}</div>')
+
+
+def _blast_html(picks, oi_note=""):
+    note = f' <span style="color:#f59e0b">{_html.escape(oi_note)}</span>' if oi_note else ""
+    head = ('<h2>🔥 Blast Picks</h2><p class="sub">Only stocks where price momentum, volume, VWAP trend and OI all point the same way. '
+            f'Fewer is better. If nothing shows, waiting is the trade.{note}</p>')
+    if not picks:
+        return f'<div class="blast">{head}<div class="empty">No blast setup right now. Check again in a few minutes (needs score, volume and OI to align).</div></div>'
+    return f'<div class="blast">{head}<div class="picks">{"".join(_pick_card(p) for p in picks)}</div></div>'
+
+
+_BLAST_CSS = """
+.blast{padding:4px 20px 14px}.blast h2{margin:0;font-size:19px}
+.picks{display:grid;grid-template-columns:repeat(auto-fit,minmax(420px,1fr));gap:14px;margin-top:10px}
+.pick{background:#101728;border:1px solid #2b4a7a;border-radius:14px;padding:12px;min-width:0}
+.ph{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap}
+.psym{font-size:19px;font-weight:800;margin-right:8px}
+.badge{font-size:11px;font-weight:800;padding:2px 8px;border-radius:6px}.badge.long{background:#0d3a22;color:#22c55e}.badge.short{background:#3f1218;color:#ef4444}
+.st{font-size:11px;padding:2px 8px;border-radius:6px;margin-left:6px;font-weight:700}.st.ok{background:#0d3a22;color:#4ade80}.st.mid{background:#3a3210;color:#facc15}.st.na{background:#2b2f3a;color:#9ca3af}
+.chart{display:block;margin:8px 0}
+.plan{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;text-align:center}
+.plan div{background:#0e1526;border:1px solid #1b2740;border-radius:8px;padding:6px 4px;font-weight:700}
+.plan i{display:block;font-style:normal;font-size:10px;color:#94a3b8;font-weight:600;text-transform:uppercase}
+.tags{margin:8px 0;display:flex;flex-wrap:wrap;gap:6px}.tags span{font-size:11px;background:#0f2a3f;color:#7dd3fc;border-radius:6px;padding:2px 7px}
+.oi{margin-top:6px;background:#0e1526;border:1px solid #1b2740;border-radius:10px;padding:8px 10px}
+.oibar{display:flex;height:12px;border-radius:6px;overflow:hidden;background:#1b2740}.oibar .c{background:#ef4444}.oibar .p{background:#22c55e}
+.oilab{display:flex;justify-content:space-between;font-size:12px;margin-top:4px}
+.oiv{font-weight:800;margin-top:4px}.oiv.mid{color:#facc15}
+.oimeta{color:#94a3b8;font-size:11px;margin-top:2px}.oi.na{color:#9ca3af;font-size:12px}
+.empty{padding:16px;background:#101728;border:1px dashed #2a3b5e;border-radius:12px;color:#cbd5e1}
+@media(max-width:600px){.blast{padding:4px 10px 12px}.picks{grid-template-columns:1fr}}
+"""
+
+
+def build_board(data, cutoff, path, indices, sample=False, oi=None, oi_note="", blast_limit=4, blast_min=None, blast_rvol=None):
     uni = build_universe(data)
     date = max(keys[-1] for _, keys in uni.values())
     rows = _board_rows(uni, date, cutoff)
@@ -632,14 +826,16 @@ def build_board(data, cutoff, path, indices, sample=False):
     t5 = _table("Elite - LONG", "Score >= 8 with strong volume (RVOL >= 1.5x)", hdr, plan_rows("LONG", 8, el, 8), wide=True)
     t6 = _table("Elite - SHORT", "Score >= 8 with strong volume (RVOL >= 1.5x)", hdr, plan_rows("SHORT", 8, el, 8), wide=True)
 
+    picks = select_blast(rows, oi, blast_min, blast_rvol, blast_limit)
+    blast_html = _blast_html(picks, oi_note)
     chips = "".join(f'<div class="chip"><b>{_html.escape(n)}</b>{v:,.2f} <span class="{"up" if c >= 0 else "dn"}">{c:+.2f}%</span></div>'
                     for n, v, c in indices) or '<div class="chip"><b>INDICES</b>not available</div>'
     stamp = f"Session {date}" + (f" (replay {cutoff.strftime('%H:%M')} IST)" if cutoff else "") + f" | generated {datetime.now().strftime('%d %b %Y %H:%M')}"
     sample_note = ' <b style="color:#f59e0b">SAMPLE DATA - not real prices.</b>' if sample else ""
     page = (f'<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
-            f'<title>Momentum Board</title><style>{_BOARD_CSS}</style></head><body>'
+            f'<title>Momentum Board</title><style>{_BOARD_CSS}{_BLAST_CSS}</style></head><body>'
             f'<header><div><h1>Momentum <span>Board</span></h1><div class="meta">{stamp}{sample_note}</div></div>'
-            f'<input id="search" placeholder="Search symbol..."></header><div class="ticker">{chips}</div>'
+            f'<input id="search" placeholder="Search symbol..."></header><div class="ticker">{chips}</div>{blast_html}'
             f'<div class="grid">{t1}{t2}{t3}{t4}{t5}{t6}</div>'
             f'<footer>Rule-based screening of {len(rows)} F&amp;O stocks from 5-minute Yahoo Finance data (may be delayed). '
             f'RVOL = volume vs normal volume till this time. Flow = percentile of traded value + RVOL. Score = ORB, VWAP, volume, gap, RSI, EMA20, day move (max 10). '
@@ -676,7 +872,9 @@ def main():
         print("No data downloaded (check internet / Yahoo).")
         return 1
     if a.html:
-        build_board(data, parse_time(a.time) if a.time else None, a.html, fetch_indices())
+        cut = parse_time(a.time) if a.time else None
+        oi, note = fetch_oi_map(blast_symbols(data, cut, limit=8))
+        build_board(data, cut, a.html, fetch_indices(), oi=oi, oi_note=note or "")
     elif a.backtest:
         run_backtest(data, parse_time(a.time) if a.time else dtime(10, 0))
     else:
