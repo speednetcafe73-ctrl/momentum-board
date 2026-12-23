@@ -1,34 +1,43 @@
 """
 Momentum Board - live web app (Streamlit).
-Files needed in the GitHub repo: app.py, nse_intraday_momentum.py, angel_feed.py, requirements.txt
+Files in the GitHub repo: app.py, upstox_feed.py, live_view.py, nse_intraday_momentum.py, angel_feed.py, requirements.txt
 Secrets (Streamlit app settings -> Secrets, NEVER on GitHub):
-    ANGEL_API_KEY, ANGEL_CLIENT_CODE, ANGEL_PIN, ANGEL_TOTP_SECRET
+    UPSTOX_TOKEN   (Upstox Analytics Token - read only)
+    ANGEL_API_KEY, ANGEL_CLIENT_CODE, ANGEL_PIN, ANGEL_TOTP_SECRET   (optional, for option OI)
 """
 from datetime import datetime, timedelta, timezone, time as dtime
 
 import pandas as pd
 import streamlit as st
-import streamlit.components.v1 as components
 
 import angel_feed
+import live_view
 import nse_intraday_momentum as nse
+import upstox_feed as up
 
 IST = timezone(timedelta(hours=5, minutes=30))
 BOARD_PATH = "/tmp/momentum_board.html"
+INDEX_NAMES = {"NIFTY 50": "Nifty 50", "BANK NIFTY": "Nifty Bank", "INDIA VIX": "India VIX", "IT": "Nifty IT",
+               "AUTO": "Nifty Auto", "PHARMA": "Nifty Pharma", "FMCG": "Nifty FMCG", "METAL": "Nifty Metal",
+               "ENERGY": "Nifty Energy", "REALTY": "Nifty Realty", "PSU BANK": "Nifty PSU Bank"}
 
 st.set_page_config(page_title="Momentum Board", page_icon="📈", layout="wide")
 
 
-def get_creds():
+def secret(name):
     try:
-        s = st.secrets
-        c = {"api_key": s.get("ANGEL_API_KEY"), "client_code": s.get("ANGEL_CLIENT_CODE"),
-             "pin": s.get("ANGEL_PIN"), "totp_secret": s.get("ANGEL_TOTP_SECRET")}
-        return c if all(c.values()) else None
+        return st.secrets.get(name)
     except Exception:
         return None
 
 
+def get_creds():
+    c = {"api_key": secret("ANGEL_API_KEY"), "client_code": secret("ANGEL_CLIENT_CODE"),
+         "pin": secret("ANGEL_PIN"), "totp_secret": secret("ANGEL_TOTP_SECRET")}
+    return c if all(c.values()) else None
+
+
+TOKEN = secret("UPSTOX_TOKEN")
 CREDS = get_creds()
 
 # ---------------- sidebar settings ----------------
@@ -41,141 +50,250 @@ with st.sidebar:
     blast_n = st.slider("Blast picks to show", 1, 6, 4)
     blast_min = st.slider("Blast minimum score", 6, 10, nse.BLAST_MIN)
     blast_rvol = st.slider("Blast minimum volume (x normal)", 1.0, 3.0, nse.BLAST_MIN_RVOL, 0.1)
-    refresh_label = st.selectbox("Auto-refresh", ["Off", "1 min", "2 min", "5 min"], index=1)
-    st.subheader("Angel One (live OI)")
-    if CREDS:
-        st.caption("Keys found in Secrets.")
-        if st.button("Test Angel One login"):
-            ok, msg = angel_feed.test_login(CREDS)
-            (st.success if ok else st.error)(msg)
-    else:
-        st.caption("Not connected. Add the 4 ANGEL_* values in app Secrets to get live OI.")
-    st.caption("Candles: Yahoo Finance 5-min (may lag a few minutes). Screening tool only - not investment advice.")
-    if st.button("Clear signal log"):
-        st.session_state["log"] = []
-        st.session_state["seen"] = set()
-
-RUN_EVERY = {"Off": None, "1 min": "60s", "2 min": "120s", "5 min": "300s"}[refresh_label]
+    st.caption("Upstox: " + ("token mila" if TOKEN else "UPSTOX_TOKEN Secrets me nahi hai"))
+    if CREDS and st.button("Test Angel One login"):
+        ok, msg = angel_feed.test_login(CREDS)
+        (st.success if ok else st.error)(msg)
+    st.caption("Screening tool only - not investment advice.")
 
 
-@st.cache_data(ttl=60, show_spinner="Downloading 5-minute data ...")
-def load_data():
-    return nse.download_all(nse.UNIVERSE)
+# ---------------- data (cached, shared by all viewers) ----------------
+@st.cache_data(ttl=6 * 3600, show_spinner="Upstox stock list ...")
+def load_master():
+    return up.load_master(nse.UNIVERSE, INDEX_NAMES)
 
 
-@st.cache_data(ttl=300, show_spinner=False)
-def load_indices():
-    try:
-        return nse.fetch_indices()
-    except Exception:
-        return []
+@st.cache_data(ttl=6 * 3600, show_spinner="Pichhle dino ka data (din me ek baar) ...")
+def load_history(day):
+    return up.all_history(TOKEN, load_master()[0])
 
 
-@st.cache_data(ttl=90, show_spinner="Reading option-chain OI ...")
+@st.cache_data(ttl=180, show_spinner="Scanning ...")
+def load_upstox():
+    eq = load_master()[0]
+    return up.all_candles(TOKEN, eq, load_history(str(datetime.now(IST).date())))
+
+
+@st.cache_data(ttl=300, show_spinner="Yahoo data (delayed) ...")
+def load_yahoo():
+    return nse.download_all(nse.UNIVERSE), nse.fetch_indices()
+
+
+@st.cache_data(ttl=2, show_spinner=False)
+def load_ltp():
+    eq, idx = load_master()
+    q = up.ltp(TOKEN, list(eq.values()) + list(idx.values()))
+    return ({s: q[k] for s, k in eq.items() if k in q}, {n: q[k] for n, k in idx.items() if k in q})
+
+
+@st.cache_data(ttl=30, show_spinner=False)
+def load_chart_candles(sym):
+    return up.intraday(TOKEN, load_master()[0][sym])
+
+
+@st.cache_data(ttl=180, show_spinner=False)
 def load_oi(symbols):
     creds = get_creds()
     if creds:
         return angel_feed.fetch_oi_map(list(symbols), creds)
     out, note = nse.fetch_oi_map(list(symbols))
     if note:
-        note = "OI is not live: connect Angel One (sidebar) - NSE blocks cloud servers"
+        note = "OI is not live: NSE blocks cloud servers"
     return out, note
+
+
+@st.cache_data(ttl=600, max_entries=3, show_spinner="Board bana rahe hain ...")
+def board_html(stamp, cutoff, min_score, topn, blast_n, blast_min, blast_rvol, _data, _indices, _source):
+    nse.MIN_SCORE, nse.TOPN = min_score, topn
+    syms = tuple(nse.blast_symbols(_data, cutoff, minscore=blast_min, limit=6))
+    oi, note = load_oi(syms) if syms else ({}, None)
+    if not nse.build_board(_data, cutoff, BOARD_PATH, _indices, oi=oi, oi_note=note or "",
+                           blast_limit=blast_n, blast_min=blast_min, blast_rvol=blast_rvol):
+        return None, syms
+    with open(BOARD_PATH, encoding="utf-8") as f:
+        return f.read().replace("Yahoo Finance data (may be delayed)", _source), syms
+
+
+@st.cache_resource
+def backoff():
+    return {"until": 0.0, "error": None}
+
+
+@st.cache_resource
+def signal_store():
+    return {}
+
+
+def signal_log(data, date, min_score, now):
+    """For every stock: the FIRST completed 5-min candle of the session where it reached the score.
+    Calculated from candles, so the time does not depend on when the page was opened."""
+    store = signal_store()
+    for k in [k for k in store if k[1] != date]:
+        del store[k]
+    rows = []
+    for sym, d in data.items():
+        days = nse.split_sessions(d)
+        if date not in days:
+            continue
+        keys = sorted(days)
+        k = keys.index(date)
+        prev = [days[x] for x in keys[max(0, k - nse.HIST_DAYS):k] if len(days[x]) >= 60]
+        day = days[date]
+        done = int((day.index + pd.Timedelta(minutes=5) <= now).sum())
+        state = store.setdefault((sym, date, min_score), {"n": 3, "found": {}})
+        for i in range(state["n"] + 1, done + 1):
+            sub = day.iloc[:i]
+            m = nse.metrics_for(sub, prev)
+            if m is None or abs(m["chg"]) * 100 > nse.MAX_MOVE_PCT:
+                continue
+            for side, (score, flags) in zip(("LONG", "SHORT"), nse.score_sides(m)):
+                if score >= min_score and side not in state["found"]:
+                    entry, sl, tp, _ = nse.trade_plan(m, side)
+                    state["found"][side] = {
+                        "time": (sub.index[-1] + timedelta(minutes=5)).strftime("%H:%M"), "stock": sym, "side": side,
+                        "score": score, "entry": round(entry, 2), "sl": round(sl, 2), "target": round(tp, 2),
+                        "signals": flags}
+        state["n"] = max(state["n"], done)
+        rows += state["found"].values()
+    return sorted(rows, key=lambda r: (r["time"], r["score"]), reverse=True)
+
+
+def sentiment(data, date, prices, indices):
+    """5 simple checks, each +1 (bullish), -1 (bearish) or 0."""
+    reasons = []
+
+    def add(name, text, vote):
+        reasons.append([name, text, vote])
+
+    def vote(x, up_at, dn_at):
+        return 1 if x > up_at else -1 if x < dn_at else 0
+
+    for name in ("NIFTY 50", "BANK NIFTY"):
+        if name in indices:
+            val, chg = indices[name]
+            add(name, f"{val:,.2f} ({chg:+.2f}%)", vote(chg, 0.3, -0.3))
+    adv = dec = above = total = 0
+    for sym, d in data.items():
+        day = d[d.index.date == date]
+        if day.empty:
+            continue
+        q = prices.get(sym)
+        last = q["ltp"] if q else float(day["Close"].iloc[-1])
+        if q and q["cp"]:
+            prev = q["cp"]
+        else:
+            before = d[d.index.date < date]
+            prev = float(before["Close"].iloc[-1])
+        adv += last > prev
+        dec += last < prev
+        vol = day["Volume"].sum()
+        if vol > 0:
+            total += 1
+            above += last > ((day["High"] + day["Low"] + day["Close"]) / 3 * day["Volume"]).sum() / vol
+    if adv + dec:
+        add("Advance / Decline", f"{adv} upar, {dec} neeche", vote(adv / (adv + dec), 0.6, 0.4))
+    if total:
+        add("VWAP ke upar", f"{above} / {total} stocks", vote(above / total, 0.6, 0.4))
+    if "INDIA VIX" in indices:
+        val, chg = indices["INDIA VIX"]
+        add("INDIA VIX (dar)", f"{val:.2f} ({chg:+.2f}%)", -vote(chg, 5, -5))
+    score = sum(r[2] for r in reasons)
+    return {"label": "BULLISH" if score >= 2 else "BEARISH" if score <= -2 else "SIDEWAYS",
+            "score": score, "reasons": reasons}
 
 
 def market_open(now):
     return now.weekday() < 5 and dtime(9, 15) <= now.time() <= dtime(15, 30)
 
 
-@st.fragment(run_every=RUN_EVERY)
-def board():
-    nse.MIN_SCORE = min_score
-    nse.TOPN = topn
-    now = datetime.now(IST)
-    data = load_data()
-    if not data:
-        st.error("No data from Yahoo Finance right now (it may be rate-limiting). Try again in a minute.")
-        return
-    cutoff = replay if replay else None
-
-    last_bar = max(d.index[-1] for d in data.values())
-    lag = (now - last_bar.to_pydatetime()).total_seconds() / 60
-    lag_txt = f"last candle {last_bar.strftime('%H:%M')} IST ({max(lag, 0):.0f} min old)"
-    src = "OI: Angel One" if CREDS else "OI: not connected"
-    if market_open(now):
-        st.success(f"● LIVE  |  {now.strftime('%a %d %b %H:%M:%S')} IST  |  refresh {refresh_label}  |  {lag_txt}  |  {src}")
-    else:
-        st.info(f"Market CLOSED  |  {now.strftime('%a %d %b %H:%M')} IST  |  showing the latest session. "
-                f"Live signals Mon-Fri 9:15-15:30 IST. ({lag_txt})")
-
-    syms = tuple(nse.blast_symbols(data, cutoff, minscore=blast_min, limit=6))
-    st.session_state["blast_syms"] = list(syms)
-    oi, oi_note = load_oi(syms) if syms else ({}, None)
-    ok = nse.build_board(data, cutoff, BOARD_PATH, load_indices(), oi=oi, oi_note=oi_note or "",
-                         blast_limit=blast_n, blast_min=blast_min, blast_rvol=blast_rvol)
-    if not ok:
-        st.warning("Not enough data to build the board yet.")
-        return
-    with open(BOARD_PATH, encoding="utf-8") as f:
-        components.html(f.read(), height=3400, scrolling=True)
-
-    # ---------------- signal log ----------------
-    uni = nse.build_universe(data)
-    date = max(keys[-1] for _, keys in uni.values())
-    cands = nse.pick_candidates(uni, date, cutoff)
-    log = st.session_state.setdefault("log", [])
-    seen = st.session_state.setdefault("seen", set())
-    fresh = []
-    for c in sorted(cands, key=lambda x: -x["score"]):
-        key = (str(date), c["sym"], c["side"])
-        if key in seen:
-            continue
-        seen.add(key)
-        fresh.append(c)
-        log.insert(0, {"time": now.strftime("%H:%M"), "stock": c["sym"], "side": c["side"], "score": c["score"],
-                       "entry": round(c["entry"], 2), "SL": round(c["sl"], 2), "target": round(c["tp"], 2),
-                       "signals": c["flags"]})
-    for c in fresh[:3]:
-        st.toast(f"NEW {c['side']}: {c['sym']}  score {c['score']}/10  entry {c['entry']:.2f}")
-    st.subheader("Signal log (new signals since you opened this page)")
-    if log:
-        st.dataframe(pd.DataFrame(log), use_container_width=True, hide_index=True)
-    else:
-        st.caption("No signal yet. A stock appears here when it reaches the minimum score.")
+def chart_payload(sym, data, price, now, live):
+    d = data[sym]
+    if live:
+        fresh = load_chart_candles(sym)
+        if len(fresh):
+            d = pd.concat([d, fresh])
+            d = d[~d.index.duplicated(keep="last")].sort_index()
+    d = d.iloc[-225:].copy()
+    ltp = price["ltp"] if price else None
+    if ltp and market_open(now) and now.time() < dtime(15, 30):   # move the running candle with the live price
+        bar = pd.Timestamp(now).tz_convert("Asia/Kolkata").floor("5min")
+        if d.index[-1] == bar:
+            i = d.index[-1]
+            d.loc[i, ["High", "Low", "Close"]] = [max(d.loc[i, "High"], ltp), min(d.loc[i, "Low"], ltp), ltp]
+        elif d.index[-1].date() == bar.date() and bar > d.index[-1]:
+            d.loc[bar] = {"Open": ltp, "High": ltp, "Low": ltp, "Close": ltp, "Volume": 0}
+    day = d.index.date
+    tv = (d["High"] + d["Low"] + d["Close"]) / 3 * d["Volume"]
+    vwap = tv.groupby(day).cumsum() / d["Volume"].groupby(day).cumsum().replace(0, float("nan"))
+    bars = [[t.strftime("%d %b %H:%M"), r.Open, r.High, r.Low, r.Close, int(r.Volume), None if pd.isna(v) else round(v, 2)]
+            for t, r, v in zip(d.index, d.itertuples(), vwap)]
+    chg = (ltp / price["cp"] - 1) * 100 if ltp and price.get("cp") else None
+    return {"sym": sym, "bars": bars, "ltp": ltp, "chg": chg}
 
 
 st.title("📈 Momentum Board")
-board()
 
 
-# ---------------- LIVE CHARTS: TradingView grid (outside the refresh loop, so charts never flicker) ----------------
-def tv_symbol(sym):
-    return "NSE:" + sym.replace("&", "_").replace("-", "_")
+@st.fragment(run_every="3s")
+def live():
+    now = datetime.now(IST)
+    prices, indices, data, error = {}, {}, {}, None
+    wait = backoff()
+    if TOKEN and now.timestamp() < wait["until"]:
+        error = wait["error"]
+    elif TOKEN:
+        try:
+            data = load_upstox()
+            prices, idx = load_ltp()
+            indices = {n: (q["ltp"], (q["ltp"] / q["cp"] - 1) * 100) for n, q in idx.items() if q["cp"]}
+        except Exception as e:
+            error = str(e)
+            wait.update(until=now.timestamp() + 60, error=error)     # retry after 1 min, don't hammer the API
+    live_feed = bool(data)
+    if not live_feed:
+        data, yidx = load_yahoo()
+        indices = {n: (v, c) for n, v, c in yidx}
+        prices = {}
+    if error:
+        st.error("Upstox: " + error)
+    if not data:
+        st.error("Abhi data nahi mil raha. Thodi der me dobara koshish hogi.")
+        return
+
+    date = max(d.index[-1].date() for d in data.values())
+    last_bar = max(d.index[-1] for d in data.values())
+    src = "Upstox live price" if prices else ("Upstox candles (live price nahi)" if live_feed else "Yahoo DELAYED data")
+    if market_open(now):
+        msg = f"● MARKET OPEN | {now.strftime('%H:%M:%S')} IST | {src} | scan har 3 min"
+        (st.success if prices else st.warning)(msg)
+    else:
+        st.info(f"Market CLOSED | session {date} | {src}")
+
+    log = signal_log(data, date, min_score, now)
+    if replay:
+        log = [r for r in log if r["time"] <= replay.strftime("%H:%M")]
+    rows = [dict(r, live=(prices.get(r["stock"]) or {}).get("ltp")) for r in log]
+    live_view.live_panel(title=f"Aaj ka market sentiment ({date})", sentiment=sentiment(data, date, prices, indices),
+                         rows=rows, key="panel", default=None)
+
+    st.subheader("Live charts")
+    options = sorted(data)
+    st.session_state.setdefault("chart_syms", ([r["stock"] for r in rows] + options)[:2])
+    st.session_state["chart_syms"] = list(dict.fromkeys(s for s in st.session_state["chart_syms"] if s in options))
+    chosen = st.multiselect("Stocks (up to 4)", options, key="chart_syms", max_selections=4)
+    if chosen:
+        live_view.charts(charts=[chart_payload(s, data, prices.get(s), now, live_feed) for s in chosen],
+                         key="charts", default=None)
+
+    chips = [(n, v, c) for n, (v, c) in indices.items()]
+    source = "Upstox data" if live_feed else "Yahoo Finance data (delayed)"
+    html, _ = board_html((str(last_bar), live_feed), replay, min_score, topn, blast_n, blast_min, blast_rvol,
+                         data, chips, source)
+    if html:
+        live_view.board_view(html=html, prices={s: q["ltp"] for s, q in prices.items() if not replay},
+                             key="board", default=None)
+    else:
+        st.warning("Board ke liye abhi data kam hai (9:35 ke baad banega).")
 
 
-def _use_blast():
-    st.session_state["chart_syms"] = list(st.session_state.get("blast_syms", []))[:4]
-
-
-st.subheader("Live charts (VWAP + EMA + RSI)")
-all_syms = sorted(nse.UNIVERSE)
-default = [s for s in st.session_state.get("blast_syms", []) if s in all_syms][:4] or all_syms[:2]
-if "chart_syms" not in st.session_state:
-    st.session_state["chart_syms"] = default
-chosen = st.multiselect("Stocks (up to 4)", all_syms, key="chart_syms", max_selections=4)
-st.button("Use current Blast picks", on_click=_use_blast)
-if chosen:
-    boxes, scripts = [], []
-    for i, sym in enumerate(chosen):
-        boxes.append(f'<div class="b"><div id="tv{i}" style="height:100%"></div></div>')
-        scripts.append('new TradingView.widget({autosize:true,symbol:"%s",interval:"5",timezone:"Asia/Kolkata",theme:"dark",'
-                       'style:"1",locale:"in",enable_publishing:false,allow_symbol_change:true,hide_side_toolbar:true,'
-                       'studies:["VWAP@tv-basicstudies","MAExp@tv-basicstudies","RSI@tv-basicstudies"],container_id:"tv%d"});'
-                       % (tv_symbol(sym), i))
-    rows = (len(chosen) + 1) // 2
-    html = ('<style>body{margin:0;background:#0b0f1a}.g{display:grid;grid-template-columns:repeat(auto-fit,minmax(460px,1fr));gap:8px}'
-            '.b{height:520px;border:1px solid #1e2a44;border-radius:10px;overflow:hidden}</style>'
-            '<div class="g">' + "".join(boxes) + '</div>'
-            '<script src="https://s3.tradingview.com/tv.js"></script><script>' + "".join(scripts) + '</script>')
-    components.html(html, height=540 * rows + 10, scrolling=True)
-st.caption("Charts by TradingView (free widget) - they run by themselves, no refresh needed. "
-           "NSE prices there may be delayed unless your TradingView account has NSE real-time data.")
+live()
