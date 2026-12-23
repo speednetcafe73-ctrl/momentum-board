@@ -55,6 +55,7 @@ function draw(box,c){
  cv.width=w*r;cv.height=H*r;cv.style.width=w+'px';cv.style.height=H+'px';var g=cv.getContext('2d');g.scale(r,r);
  var v=view[c.sym]||(view[c.sym]={n:75,hover:null}), d=c.bars.slice(-v.n), n=d.length; if(!n)return;
  var pw=w-62,ph=260,vh=60,hi=Math.max.apply(null,d.map(function(x){return x[2]})),lo=Math.min.apply(null,d.map(function(x){return x[3]}));
+ (c.levels||[]).forEach(function(q){hi=Math.max(hi,q[0]);lo=Math.min(lo,q[0])});
  var pad=(hi-lo)*.07||1;hi+=pad;lo-=pad;var mv=Math.max.apply(null,d.map(function(x){return x[5]}))||1,st=pw/n,bw=Math.max(st*.65,1);
  function y(p){return 6+(hi-p)/(hi-lo)*ph}
  g.font='10px system-ui';
@@ -68,6 +69,8 @@ function draw(box,c){
  d.forEach(function(x,i){var cx=i*st+st/2,k=x[0].slice(0,6);if(x[6]==null)return;k!==day?g.moveTo(cx,y(x[6])):g.lineTo(cx,y(x[6]));day=k});g.stroke();g.lineWidth=1;
  var l=d[n-1][4];g.setLineDash([3,3]);g.strokeStyle='#38bdf8';g.beginPath();g.moveTo(0,y(l));g.lineTo(pw,y(l));g.stroke();g.setLineDash([]);
  g.fillStyle='#38bdf8';g.fillRect(pw+2,y(l)-8,58,16);g.fillStyle='#0b0f1a';g.fillText(l.toFixed(2),pw+6,y(l)+3);
+ (c.levels||[]).forEach(function(q){g.strokeStyle=g.fillStyle=q[2];g.setLineDash([6,4]);g.beginPath();g.moveTo(0,y(q[0]));g.lineTo(pw,y(q[0]));g.stroke();g.setLineDash([]);g.fillText(q[1]+' '+num(q[0]),6,y(q[0])-4)});
+ (c.points||[]).forEach(function(q){var k=d.findIndex(function(x){return x[0]===q[0]});if(k<0)return;var cx=k*st+st/2;g.fillStyle='#facc15';g.beginPath();g.arc(cx,y(q[1]),4,0,7);g.fill();g.fillText(q[2],cx-10,y(q[1])+(y(q[1])>ph/2?14:-8))});
  var j=v.hover==null?n-1:Math.min(n-1,Math.floor(v.hover/st)),q=d[j];
  if(v.hover!=null){g.strokeStyle='#64748b';g.beginPath();g.moveTo(j*st+st/2,0);g.lineTo(j*st+st/2,H-16);g.stroke()}
  box.querySelector('.ohlc').textContent=q[0]+'  O '+num(q[1])+'  H '+num(q[2])+'  L '+num(q[3])+'  C '+num(q[4])+'  Vol '+q[5].toLocaleString('en-IN');
@@ -75,7 +78,7 @@ function draw(box,c){
 function render(a){
  var key=a.charts.map(function(c){return c.sym}).join();
  if(root.dataset.key!==key){root.dataset.key=key;
-  root.innerHTML='<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(420px,1fr));gap:8px">'+a.charts.map(function(c){
+  root.innerHTML='<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(420px,100%),1fr));gap:8px">'+a.charts.map(function(c){
    return '<div class="card" style="min-width:0;margin:0;padding:8px"><div><b>'+esc(c.sym)+'</b> <span class="px"></span> <span class="muted" style="font-size:11px">5 min | purple = VWAP | scroll = zoom</span></div><div class="ohlc muted" style="font-size:11px"></div><canvas></canvas></div>'}).join('')+'</div>';
   Array.from(root.firstChild.children).forEach(function(box,i){var cv=box.querySelector('canvas'),s=a.charts[i].sym;
    cv.onmousemove=function(e){view[s].hover=e.offsetX;draw(box,store[i])};
@@ -111,6 +114,25 @@ function render(a){
 """
 
 
+# ---------- Quasimodo A+ table ----------
+_QM_JS = """
+function render(a){
+ var h='<div class="card"><b>🎯 Quasimodo setups (aaj)</b> <span class="muted">Market: '+esc(a.mood)+'</span><div class="scroll"><table><thead><tr>'
+  +['Found','Stock','Side','Grade','Status','Entry','Live','SL','Target','Market saath?','Kyu'].map(function(x){return '<th>'+x+'</th>'}).join('')+'</tr></thead><tbody>';
+ if(!a.rows.length)h+='<tr><td colspan="11" class="muted">Abhi koi setup nahi. Setup na ho to trade nahi.</td></tr>';
+ a.rows.forEach(function(r){var st=r.status,near=st==='WAITING'&&r.live!=null&&Math.abs(r.live/r.entry-1)<0.002;
+  var txt=near?'ENTRY ke paas':st==='OPEN'?'Entry mili '+r.filled:st==='WAITING'?'Retest ka wait':st==='TARGET'?'Target laga':st==='SL'?'SL laga':st==='CLOSED'?'Din khatam':'Entry nahi mili';
+  h+='<tr><td>'+r.found+'</td><td><b>'+esc(r.stock)+'</b></td><td class="'+(r.side==='BUY'?'up':'dn')+'">'+r.side+'</td><td><b class="'+(r.grade==='A+'?'mid':'')+'">'+r.grade+'</b> '+r.score+'/10</td><td class="'+(st==='TARGET'?'up':st==='SL'?'dn':near?'mid':'')+'">'+txt
+   +'</td><td>'+num(r.entry)+'</td><td><b>'+num(r.live)+'</b></td><td>'+num(r.sl)+'</td><td>'+num(r.target)+'</td><td>'+(r.market?'✅':'❌')+'</td><td>'+esc(r.why)+'</td></tr>'});
+ h+='</tbody></table></div></div><div class="card"><b>Backtest: pichhle '+a.sessions+' din</b> <span class="muted">(cost kaat kar, 1R = SL ka paisa)</span><table><thead><tr>'
+  +['Grade','Trades','Win %','Avg per trade','Total'].map(function(x){return '<th>'+x+'</th>'}).join('')+'</tr></thead><tbody>';
+ a.stats.forEach(function(s){h+='<tr><td>'+s.grade+'</td><td>'+s.trades+'</td><td>'+(s.win==null?'-':s.win.toFixed(0)+'%')+'</td><td class="'+(s.avg>0?'up':'dn')+'">'+(s.avg==null?'-':(s.avg>0?'+':'')+s.avg.toFixed(2)+'R')+'</td><td>'+(s.total>0?'+':'')+s.total.toFixed(1)+'R</td></tr>'});
+ root.innerHTML=h+'</tbody></table><div class="muted" style="font-size:12px">Avg 0 se neeche ho to us grade par trade mat lijiye. Itne kam din ka result bharose layak saboot nahi hai.</div></div>';
+ height();
+}
+"""
+
+
 def _declare(name, js):
     path = os.path.join(tempfile.gettempdir(), "momentum_views", name)
     os.makedirs(path, exist_ok=True)
@@ -122,3 +144,4 @@ def _declare(name, js):
 live_panel = _declare("live", _LIVE_JS)
 charts = _declare("charts", _CHART_JS)
 board_view = _declare("board", _BOARD_JS)
+qm_panel = _declare("qm", _QM_JS)

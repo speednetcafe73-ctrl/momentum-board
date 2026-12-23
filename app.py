@@ -13,6 +13,7 @@ import streamlit as st
 import angel_feed
 import live_view
 import nse_intraday_momentum as nse
+import quasimodo
 import upstox_feed as up
 
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -231,8 +232,13 @@ def chart_payload(sym, data, price, now, live):
     return {"sym": sym, "bars": bars, "ltp": ltp, "chg": chg}
 
 
+@st.cache_data(ttl=600, max_entries=2, show_spinner="Quasimodo scan + backtest ...")
+def qm_scan(stamp, _data, _now):
+    return quasimodo.scan(_data, _now)
+
+
 st.title("📈 Momentum Board")
-VIEWS = ["📋 Signals + Sentiment", "📈 Live Charts", "🔥 Scanner Board"]
+VIEWS = ["📋 Signals + Sentiment", "📈 Live Charts", "🔥 Scanner Board", "🎯 A+ Quasimodo"]
 view = st.radio("View", VIEWS, index=0, horizontal=True, label_visibility="collapsed")
 
 
@@ -289,6 +295,26 @@ def live():
         if chosen:
             live_view.charts(charts=[chart_payload(s, data, prices.get(s), now, live_feed) for s in chosen],
                              key="charts", default=None)
+    elif view == VIEWS[3]:
+        setups = qm_scan((str(last_bar), live_feed, int(now.timestamp() // 180)), data, now)
+        mood = sentiment(data, date, prices, indices)["label"]
+        grades = ["A+"] if st.radio("Grade", ["Sirf A+", "A+ aur A"], horizontal=True) == "Sirf A+" else ["A+", "A"]
+        today = sorted((s for s in setups if s["day"] == date and s["grade"] in grades
+                        and (not replay or s["found"] <= replay.strftime("%H:%M"))),
+                       key=lambda s: s["found"], reverse=True)
+        table = [dict({k: v for k, v in s.items() if k not in ("day", "points")},
+                      live=(prices.get(s["stock"]) or {}).get("ltp"),
+                      market={"BUY": "BULLISH", "SELL": "BEARISH"}[s["side"]] == mood) for s in today]
+        live_view.qm_panel(rows=table, mood=mood, stats=quasimodo.stats([s for s in setups if s["day"] < date]),
+                           sessions=len({s["day"] for s in setups if s["day"] < date}), key="qm", default=None)
+        if today:
+            labels = {f'{s["stock"]} {s["side"]} {s["found"]} ({s["grade"]})': s for s in today}
+            pick = labels[st.selectbox("Setup ka chart", list(labels))]
+            chart = chart_payload(pick["stock"], data, prices.get(pick["stock"]), now, live_feed)
+            chart["levels"] = [[pick["entry"], "ENTRY", "#38bdf8"], [pick["sl"], "SL", "#ef4444"],
+                               [pick["target"], "TARGET", "#22c55e"]]
+            chart["points"] = pick["points"]
+            live_view.charts(charts=[chart], key="qm_chart", default=None)
     else:
         chips = [(n, v, c) for n, (v, c) in indices.items()]
         source = "Upstox data" if live_feed else "Yahoo Finance data (delayed)"
