@@ -232,6 +232,8 @@ def chart_payload(sym, data, price, now, live):
 
 
 st.title("📈 Momentum Board")
+VIEWS = ["📋 Signals + Sentiment", "📈 Live Charts", "🔥 Scanner Board"]
+view = st.radio("View", VIEWS, index=0, horizontal=True, label_visibility="collapsed")
 
 
 @st.fragment(run_every="3s")
@@ -273,27 +275,29 @@ def live():
     if replay:
         log = [r for r in log if r["time"] <= replay.strftime("%H:%M")]
     rows = [dict(r, live=(prices.get(r["stock"]) or {}).get("ltp")) for r in log]
-    live_view.live_panel(title=f"Aaj ka market sentiment ({date})", sentiment=sentiment(data, date, prices, indices),
-                         rows=rows, key="panel", default=None)
 
-    st.subheader("Live charts")
-    options = sorted(data)
-    st.session_state.setdefault("chart_syms", ([r["stock"] for r in rows] + options)[:2])
-    st.session_state["chart_syms"] = list(dict.fromkeys(s for s in st.session_state["chart_syms"] if s in options))
-    chosen = st.multiselect("Stocks (up to 4)", options, key="chart_syms", max_selections=4)
-    if chosen:
-        live_view.charts(charts=[chart_payload(s, data, prices.get(s), now, live_feed) for s in chosen],
-                         key="charts", default=None)
-
-    chips = [(n, v, c) for n, (v, c) in indices.items()]
-    source = "Upstox data" if live_feed else "Yahoo Finance data (delayed)"
-    html, _ = board_html((str(last_bar), live_feed), replay, min_score, topn, blast_n, blast_min, blast_rvol,
-                         data, chips, source)
-    if html:
-        live_view.board_view(html=html, prices={s: q["ltp"] for s, q in prices.items() if not replay},
-                             key="board", default=None)
+    if view == VIEWS[0]:
+        live_view.live_panel(title=f"Aaj ka market sentiment ({date})",
+                             sentiment=sentiment(data, date, prices, indices), rows=rows, key="panel", default=None)
+    elif view == VIEWS[1]:
+        options = sorted(data)
+        picked = st.session_state.get("kept_syms") or list(dict.fromkeys([r["stock"] for r in rows] + options))[:2]
+        st.session_state.setdefault("chart_syms", picked)
+        st.session_state["chart_syms"] = [s for s in st.session_state["chart_syms"] if s in options]
+        chosen = st.multiselect("Stocks (up to 4)", options, key="chart_syms", max_selections=4)
+        st.session_state["kept_syms"] = chosen       # remember the choice while another view is open
+        if chosen:
+            live_view.charts(charts=[chart_payload(s, data, prices.get(s), now, live_feed) for s in chosen],
+                             key="charts", default=None)
     else:
-        st.warning("Board ke liye abhi data kam hai (9:35 ke baad banega).")
-
+        chips = [(n, v, c) for n, (v, c) in indices.items()]
+        source = "Upstox data" if live_feed else "Yahoo Finance data (delayed)"
+        html, _ = board_html((str(last_bar), live_feed), replay, min_score, topn, blast_n, blast_min, blast_rvol,
+                             data, chips, source)
+        if html:
+            live_view.board_view(html=html, prices={s: q["ltp"] for s, q in prices.items() if not replay},
+                                 key="board", default=None)
+        else:
+            st.warning("Board ke liye abhi data kam hai (9:35 ke baad banega).")
 
 live()
